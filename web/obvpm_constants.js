@@ -835,26 +835,54 @@ function resolveOutput(node, slot, frame, seen, type) {
     return [[...frame.path, node.id].join(":"), slot];
 }
 
-/** The prompt reference a getter's constant stands for, or null. */
-function sourceForGetter(getter, frame) {
+/**
+ * The prompt reference a getter's constant stands for, or null.
+ *
+ * Constants are global by name: the setter may live in any instanced
+ * graph -- a sibling subgraph, a child, or the root -- not only above the
+ * getter. `frames` is every instanced graph's frame collected during the
+ * walk, so the setter's own frame carries the right execution-id path.
+ * A name backed by more than one setter is ambiguous and refuses rather
+ * than picking a copy, matching findConstantSetter.
+ */
+function sourceForGetter(getter, frames) {
     const name = constantOf(getter);
     if (!name) return null;
-    for (let f = frame; f; f = f.parent) {
+    let found = null;
+    for (const f of frames) {
         const setter = nodesOf(f.graph).find(
             (n) => isConstantSetter(n) && constantOf(n) === name);
         if (!setter) continue;
-        if (isOurSetter(setter)) {
-            return resolveOutput(setter, 0, f, new Set(), BUNDLE_TYPE);
-        }
-        return resolveInput(setter, 0, f, new Set());
+        if (found) return null;   // ambiguous: two setters share the name
+        found = { setter, frame: f };
     }
-    return null;
+    if (!found) return null;
+    if (isOurSetter(found.setter)) {
+        return resolveOutput(found.setter, 0, found.frame, new Set(), BUNDLE_TYPE);
+    }
+    return resolveInput(found.setter, 0, found.frame, new Set());
 }
 
 export function fillConstants(output, root) {
     if (!output || !root) return;
-    const walk = (frame, depth) => {
+    // Collect every instanced graph's frame first. Constants are global by
+    // name, so a getter must be able to find a setter in any graph -- a
+    // sibling subgraph, a child, or the root -- not only the ones above it.
+    const frames = [];
+    const collect = (frame, depth) => {
         if (depth > 16) return;
+        frames.push(frame);
+        for (const node of nodesOf(frame.graph)) {
+            if (node.subgraph && node.isSubgraphNode?.()
+                    && node.mode !== MODE_NEVER && node.mode !== MODE_BYPASS) {
+                collect({ graph: node.subgraph, path: [...frame.path, node.id],
+                          parent: frame }, depth + 1);
+            }
+        }
+    };
+    collect({ graph: root, path: [], parent: null }, 0);
+
+    for (const frame of frames) {
         for (const node of nodesOf(frame.graph)) {
             if (node.type === BUNDLE || node.type === UNBUNDLE
                     || OWN_TITLE.has(node.type)) {
@@ -870,21 +898,15 @@ export function fillConstants(output, root) {
                 const id = [...frame.path, node.id].join(":");
                 const entry = output[id];
                 if (entry && entry.inputs && entry.inputs.in == null) {
-                    const ref = sourceForGetter(node, frame);
+                    const ref = sourceForGetter(node, frames);
                     // Only a node that made it into the prompt can feed
                     // it; anything else leaves `in` out, which the node
                     // then explains by name.
                     if (ref && output[ref[0]]) entry.inputs.in = ref;
                 }
             }
-            if (node.subgraph && node.isSubgraphNode?.()
-                    && node.mode !== MODE_NEVER && node.mode !== MODE_BYPASS) {
-                walk({ graph: node.subgraph, path: [...frame.path, node.id],
-                       parent: frame }, depth + 1);
-            }
         }
-    };
-    walk({ graph: root, path: [], parent: null }, 0);
+    }
 }
 
 // ---------------------------------------------------------------------
